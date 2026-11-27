@@ -15,6 +15,8 @@ static_assert(MYNEWT_VAL(BLE_STORE_MAX_CCCDS)>=12,"Need persistent subscriptions
 #include "HidReportMap.h"
 #include <atomic>
 
+static constexpr uint8_t hidInfoFlags=0x03;
+
 // NVS key names are at most 15 characters; a longer key fails every write.
 static constexpr char presetShortcutsKey[]="preset-keys";
 static_assert(sizeof(presetShortcutsKey)<=16,"NVS keys are at most 15 characters");
@@ -37,6 +39,15 @@ void BleHid::begin(uint8_t slot) {
   _events = xQueueCreate(32, sizeof(Event));
   assert(_events);
   if(!_prefs.begin("multi-host",false)){Serial.println("[Config] Cannot open persistent settings");abort();}
+  if(_prefs.isKey("conn-log")&&_prefs.getBytesLength("conn-log")==sizeof(_connectionLog)){
+    ConnectionLog saved;if(_prefs.getBytes("conn-log",&saved,sizeof(saved))==sizeof(saved))_connectionLog.load(&saved,sizeof(saved));
+  }
+  ++_connectionLog.boot;
+  _connectionLog.each([&](const ConnectionLog::Entry &e){
+    Serial.printf("[ConnLog] boot=%lu t=%lus %s slot=%d code=0x%02x%s%s addr=%02x:%02x:%02x:%02x:%02x:%02x\n",(unsigned long)e.boot,(unsigned long)(e.ms/1000),
+      connectionKindName(e.kind),e.slot==0xff?0:e.slot+1,e.code,e.kind==ConnectionLog::Dropped?" ":"",e.kind==ConnectionLog::Dropped?connectionCauseName(e.code):"",
+      e.address[5],e.address[4],e.address[3],e.address[2],e.address[1],e.address[0]);
+  });
   if (_prefs.isKey("config") && _prefs.getBytesLength("config")==sizeof(_config)) {
     _prefs.getBytes("config",&_config,sizeof(_config));
     if(_config.version!=1||_config.selected>=3){Serial.println("[Config] Invalid persistent settings");abort();}
@@ -115,7 +126,10 @@ void BleHid::begin(uint8_t slot) {
   _hid = new NimBLEHIDDevice(_server);
   _hid->setManufacturer(Board::manufacturer);
   _hid->setPnp(0x02, 0x303a, 0x0001, 0x0100);
-  _hid->setHidInfo(0, 1);
+  // HID Information flags: bit 0 remote wake, bit 1 normally connectable.
+  // The switcher advertises whenever a computer is not connected; without
+  // bit 1, macOS stops trying to reconnect after a long absence.
+  _hid->setHidInfo(0, hidInfoFlags);
   _hid->setReportMap(reportMap, sizeof(reportMap));
   _input = _hid->getInputReport(1);
   _input->setCallbacks(this);
@@ -131,7 +145,7 @@ void BleHid::begin(uint8_t slot) {
     // Separate HID service, like separate USB interfaces on NanoKVM. Do not
     // instantiate another NimBLEHIDDevice: Device Information is single-instance.
     auto relativeHid=_server->createService(NimBLEUUID(uint16_t(0x1812)));
-    const uint8_t info[4]={0x11,0x01,0,1};
+    const uint8_t info[4]={0x11,0x01,0,hidInfoFlags};
     relativeHid->createCharacteristic(NimBLEUUID(uint16_t(0x2a4a)),NIMBLE_PROPERTY::READ)->setValue(info,sizeof(info));
     relativeHid->createCharacteristic(NimBLEUUID(uint16_t(0x2a4b)),NIMBLE_PROPERTY::READ)->setValue(relativeReportMap,sizeof(relativeReportMap));
     relativeHid->createCharacteristic(NimBLEUUID(uint16_t(0x2a4c)),NIMBLE_PROPERTY::WRITE_NR);
@@ -184,14 +198,29 @@ void BleHid::begin(uint8_t slot) {
   printStatus();
 }
 
-void BleHid::enqueue(Kind kind, const NimBLEConnInfo &info, uint16_t sub, uint8_t reportId) {
+void BleHid::enqueue(Kind kind, const NimBLEConnInfo &info, uint16_t sub, uint8_t reportId, uint16_t reason) {
   // Incoming keyboard links belong to the BLE central, never a computer slot.
   if(!info.isSlave())return;
   Event event{kind, info.getConnHandle(), *info.getIdAddress().getBase(),
               info.isEncrypted(), info.isBonded(), sub, reportId};
+  event.reason = reason;
   if (xQueueSend(_events, &event, 0) != pdTRUE) {
     portENTER_CRITICAL(&_eventMux); _eventOverflow = true; portEXIT_CRITICAL(&_eventMux);
   }
+}
+
+void BleHid::recordConnection(uint8_t kind,uint8_t slot,uint8_t code,const ble_addr_t *identity,bool persist){
+  _connectionLog.add(kind,slot,code,identity?identity->val:nullptr,millis());
+  // Persist once per link outcome; connect/secure entries ride along with it.
+  if(persist&&_prefs.putBytes("conn-log",&_connectionLog,sizeof(_connectionLog))!=sizeof(_connectionLog))
+    Serial.println("[ConnLog] Could not save connection log");
+}
+void BleHid::drop(uint16_t handle,uint8_t cause){
+  ble_gap_conn_desc live;const bool found=ble_gap_conn_find(handle,&live)==0;
+  const auto p=peer(handle);
+  Serial.printf("[BLE] Dropping handle %u: %s\n",handle,connectionCauseName(cause));
+  recordConnection(ConnectionLog::Dropped,p&&p->slot>=0?uint8_t(p->slot):0xff,cause,found?&live.peer_id_addr:nullptr,true);
+  if(_server)_server->disconnect(handle);
 }
 
 BleHid::Peer *BleHid::peer(uint16_t handle) {
@@ -216,20 +245,22 @@ void BleHid::handle(const Event &e) {
     _router.disconnect(e.handle);
     auto p = peer(e.handle);
     if(p && p->slot==int(selected())){++_connectionRevision;_calibrationPending.clear();_pendingMouse.clear();_pendingKeyboard.clear();}
-    if (p) { Serial.printf("[BLE] Disconnected slot %d\n", p->slot + 1); *p = {}; }
+    const uint8_t hciReason=e.reason>=0x200&&e.reason<0x300?uint8_t(e.reason-0x200):0xff;
+    recordConnection(ConnectionLog::Disconnected,p&&p->slot>=0?uint8_t(p->slot):0xff,hciReason,p?&p->identity:&e.identity,true);
+    if (p) { Serial.printf("[BLE] Disconnected slot %d (reason 0x%02x)\n", p->slot + 1, hciReason); *p = {}; }
     return;
   }
   // Ignore stale queued events for connections that have already gone away.
   ble_gap_conn_desc live;
   if (ble_gap_conn_find(e.handle, &live) != 0 || live.role != BLE_GAP_ROLE_SLAVE) return;
   for(const auto &stored:_config.slots)if(stored.assigned==2&&stored.type==live.peer_id_addr.type&&
-    !memcmp(stored.address,live.peer_id_addr.val,6)){_server->disconnect(e.handle);return;}
+    !memcmp(stored.address,live.peer_id_addr.val,6)){drop(e.handle,ConnectionLog::ForgottenIdentity);return;}
   auto p = peer(e.handle);
-  if(p&&p->forgetting){_server->disconnect(e.handle);return;}
+  if(p&&p->forgetting){drop(e.handle,ConnectionLog::Forgetting);return;}
   if (!p) {
     for (auto &candidate : _peers)
       if (candidate.handle == MultiHostRouter::NONE) { p = &candidate; break; }
-    if (!p) { _server->disconnect(e.handle); return; }
+    if (!p) { drop(e.handle,ConnectionLog::NoFreePeer); return; }
     *p = {};
     p->handle = e.handle;
     p->recovery.reset(millis());
@@ -238,9 +269,10 @@ void BleHid::handle(const Event &e) {
     // Do not replace an occupied slot with a new computer.
     if (knownSlot(e.identity) < 0 && _assigned[p->pairingSlot]) {
       Serial.println("[BLE] Select an unpaired slot before pairing a new computer");
-      _server->disconnect(e.handle); return;
+      drop(e.handle,ConnectionLog::NewComputerSlotOccupied); return;
     }
     Serial.printf("[BLE] Connected handle %u; authenticating\n", e.handle);
+    recordConnection(ConnectionLog::Connected,0xff,0,&e.identity,false);
     // Auth/subscription restoration may arrive before the Connected callback.
     // Initialize once per handle; never erase an already restored peer.
     // Keep the central's negotiated timing during authentication. Concurrent
@@ -252,16 +284,16 @@ void BleHid::handle(const Event &e) {
     if(e.subscription&1)p->subscribed|=bit;else p->subscribed&=~bit;
   }
   if (!p->encrypted && (e.kind == Authenticated || (live.sec_state.encrypted && live.sec_state.bonded))) {
-    if (!live.sec_state.encrypted || !live.sec_state.bonded) { _server->disconnect(e.handle); return; }
+    if (!live.sec_state.encrypted || !live.sec_state.bonded) { drop(e.handle,ConnectionLog::NotEncrypted); return; }
     const ble_addr_t identity=live.peer_id_addr;
     int slot = knownSlot(identity);
     if (slot < 0) {
       slot = p->pairingSlot;
-      if (_assigned[slot]) { _server->disconnect(e.handle); return; }
+      if (_assigned[slot]) { drop(e.handle,ConnectionLog::PairingSlotOccupied); return; }
       SlotConfig next=_config;
       next.slots[slot].assigned=1;next.slots[slot].type=identity.type;
       memcpy(next.slots[slot].address,identity.val,6);++next.generation;
-      if(!saveConfig(next)) { Serial.println("[BLE] Could not save pairing slot");_server->disconnect(e.handle);return; }
+      if(!saveConfig(next)) { Serial.println("[BLE] Could not save pairing slot");drop(e.handle,ConnectionLog::SaveFailed);return; }
       _config=next;applyIdentities();
       Serial.printf("[BLE] Saved computer to slot %d\n", slot + 1);
       // A new computer appears on screen in the active preset only.
@@ -270,11 +302,12 @@ void BleHid::handle(const Event &e) {
     }
     for (auto &other : _peers)
       if (&other != p && other.handle != MultiHostRouter::NONE && other.slot == slot) {
-        _server->disconnect(e.handle); return;
+        drop(e.handle,ConnectionLog::DuplicateSlot); return;
       }
     p->slot = slot; p->identity = identity; p->encrypted = true;
     _router.connect(slot, e.handle);
     Serial.printf("[BLE] Authenticated slot %d\n", slot + 1);
+    recordConnection(ConnectionLog::Secured,uint8_t(slot),0,&identity,false);
   }
   updateReady(*p);
   if(e.kind==EdgeSubscription||e.kind==EdgeSample){
@@ -303,7 +336,7 @@ void BleHid::loop() {
     Serial.println("[BLE] Event queue overflow; disconnecting to reset routing safely");
     for (auto &p : _peers) { _router.disconnect(p.handle); p = {}; }
     xQueueReset(_events);
-    for (auto handle : _server->getPeerDevices()) _server->disconnect(handle);
+    for (auto handle : _server->getPeerDevices()) drop(handle,ConnectionLog::EventOverflow);
   }
   Event e;
   while (xQueueReceive(_events, &e, 0) == pdTRUE) handle(e);
@@ -349,12 +382,12 @@ void BleHid::loop() {
       }
     }else if(action==ReconnectGuard::Action::Disconnect){
       Serial.printf("[BLE] Recovering stalled connection handle %u; keeping saved pairing\n",p.handle);
-      _router.disconnect(p.handle);_server->disconnect(p.handle);
+      _router.disconnect(p.handle);drop(p.handle,ConnectionLog::StalledLink);
     }
   }
   if(_failedSince&&millis()-_failedSince>=5000){
     _failedSince=0;++_recoveries;++_inputEpoch;releaseAll();
-    for(auto &p:_peers)if(p.slot==int(selected())){_router.disconnect(p.handle);_server->disconnect(p.handle);}
+    for(auto &p:_peers)if(p.slot==int(selected())){_router.disconnect(p.handle);drop(p.handle,ConnectionLog::StalledSends);}
     Serial.println("[Recovery] Reconnecting selected Bluetooth host after stalled sends");
   }
   _router.service();
@@ -683,7 +716,7 @@ String BleHid::forgetComputer(unsigned slot){
         p.forgetting=true;
         if(slot==selected()){releaseAll();++_connectionRevision;}
         _router.disconnect(p.handle);
-        if(_server)_server->disconnect(p.handle);
+        drop(p.handle,ConnectionLog::ForgetComputer);
       }
       applyIdentities();
       // NimBLE requires advertising to stop before removing a peer's IRK.
