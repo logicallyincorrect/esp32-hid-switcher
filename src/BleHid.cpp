@@ -26,6 +26,30 @@ namespace {
 // for a subscription record. Never trade a pairing for one: the live
 // subscription still works and only its persistence is skipped.
 std::atomic<uint32_t> skippedSubscriptionWrites{0};
+// Test hook: stall the next long-term-key lookup so a computer's encryption
+// times out on demand, reproducing how macOS reacts to a link that dies
+// mid-encryption without needing a marginal radio link.
+std::atomic<uint32_t> stallNextEncryptionMs{0};
+std::atomic<bool> restartAfterStall{false};
+uint8_t stallTarget[6]={};std::atomic<bool> stallTargeted{false};
+struct TestRounds{uint32_t magic,remaining,ms;uint8_t target[6];};
+RTC_NOINIT_ATTR TestRounds testRounds;
+constexpr uint32_t testRoundsMagic=0x57A11ED5;
+ble_store_read_fn *storeRead=nullptr;
+int stallingStoreRead(int type,const union ble_store_key *key,union ble_store_value *value){
+  if(type==BLE_STORE_OBJ_TYPE_OUR_SEC&&(!stallTargeted||!memcmp(key->sec.peer_addr.val,stallTarget,6))){
+    const uint32_t ms=stallNextEncryptionMs.exchange(0);
+    if(ms){
+      Serial.printf("[Test] Stalling encryption %lu ms\n",(unsigned long)ms);vTaskDelay(pdMS_TO_TICKS(ms));
+      // Simulate the link vanishing mid-encryption, as at the edge of range.
+      if(restartAfterStall.exchange(false)){
+        if(testRounds.magic==testRoundsMagic&&testRounds.remaining)--testRounds.remaining;
+        Serial.printf("[Test] Restarting mid-encryption (%lu rounds left)\n",(unsigned long)(testRounds.magic==testRoundsMagic?testRounds.remaining:0));Serial.flush();esp_restart();
+      }
+    }
+  }
+  return storeRead(type,key,value);
+}
 struct StorePolicy : NimBLEDeviceCallbacks {
   int onStoreStatus(ble_store_status_event *event,void *arg) override {
     if(event->event_code==BLE_STORE_EVENT_OVERFLOW&&(event->overflow.obj_type==BLE_STORE_OBJ_TYPE_CCCD||
@@ -44,8 +68,8 @@ void BleHid::begin(uint8_t slot) {
   }
   ++_connectionLog.boot;
   _connectionLog.each([&](const ConnectionLog::Entry &e){
-    Serial.printf("[ConnLog] boot=%lu t=%lus %s slot=%d code=0x%02x%s%s addr=%02x:%02x:%02x:%02x:%02x:%02x\n",(unsigned long)e.boot,(unsigned long)(e.ms/1000),
-      connectionKindName(e.kind),e.slot==0xff?0:e.slot+1,e.code,e.kind==ConnectionLog::Dropped?" ":"",e.kind==ConnectionLog::Dropped?connectionCauseName(e.code):"",
+    Serial.printf("[ConnLog] boot=%lu t=%lus %s slot=%d code=0x%02x rssi=%d%s%s addr=%02x:%02x:%02x:%02x:%02x:%02x\n",(unsigned long)e.boot,(unsigned long)(e.ms/1000),
+      connectionKindName(e.kind),e.slot==0xff?0:e.slot+1,e.code,e.rssi,e.kind==ConnectionLog::Dropped?" ":"",e.kind==ConnectionLog::Dropped?connectionCauseName(e.code):"",
       e.address[5],e.address[4],e.address[3],e.address[2],e.address[1],e.address[0]);
   });
   if (_prefs.isKey("config") && _prefs.getBytesLength("config")==sizeof(_config)) {
@@ -109,6 +133,19 @@ void BleHid::begin(uint8_t slot) {
   if(!validDeviceName(_deviceName.c_str(),_deviceName.length()))_deviceName=Board::defaultName;
   NimBLEDevice::setDeviceCallbacks(&storePolicy);
   NimBLEDevice::init(_deviceName.c_str());
+  storeRead=ble_hs_cfg.store_read_cb;ble_hs_cfg.store_read_cb=stallingStoreRead;
+  // Computers transmit far more quietly than the switcher: at the desk the
+  // switcher hears them ~15 dB weaker than they hear it. A laptop at the edge
+  // then hears advertising and keeps starting connections the switcher cannot
+  // hear back; links that die mid-encryption make macOS stop reconnecting.
+  // Quiet advertising makes computers start connecting only where the switcher
+  // hears them at about -84 dBm or better. Connections keep the default power.
+  constexpr int8_t advertisingDbm=-12;
+  if(!NimBLEDevice::setPower(advertisingDbm,NimBLETxPowerType::Advertise))Serial.println("[BLE] Could not set advertising power");
+  if(testRounds.magic==testRoundsMagic&&testRounds.remaining&&testRounds.remaining<=1000){
+    memcpy(stallTarget,testRounds.target,6);stallTargeted=true;restartAfterStall=true;stallNextEncryptionMs=testRounds.ms;
+    Serial.printf("[Test] Armed: kill next encryption, %lu rounds left\n",(unsigned long)testRounds.remaining);
+  }else testRounds.magic=0;
   for(unsigned i=0;i<3;++i)if(_config.slots[i].assigned==2)forgetComputer(i);
   int subscriptions=0;ble_store_util_count(BLE_STORE_OBJ_TYPE_CCCD,&subscriptions);
   Serial.printf("[BLE diagnostic] restored bonds=%u subscriptions=%d/%d\n",NimBLEDevice::getNumBonds(),subscriptions,MYNEWT_VAL(BLE_STORE_MAX_CCCDS));
@@ -209,17 +246,29 @@ void BleHid::enqueue(Kind kind, const NimBLEConnInfo &info, uint16_t sub, uint8_
   }
 }
 
-void BleHid::recordConnection(uint8_t kind,uint8_t slot,uint8_t code,const ble_addr_t *identity,bool persist){
-  _connectionLog.add(kind,slot,code,identity?identity->val:nullptr,millis());
+void BleHid::recordConnection(uint8_t kind,uint8_t slot,uint8_t code,const ble_addr_t *identity,bool persist,int8_t rssi){
+  _connectionLog.add(kind,slot,code,identity?identity->val:nullptr,millis(),rssi);
   // Persist once per link outcome; connect/secure entries ride along with it.
   if(persist&&_prefs.putBytes("conn-log",&_connectionLog,sizeof(_connectionLog))!=sizeof(_connectionLog))
     Serial.println("[ConnLog] Could not save connection log");
+}
+void BleHid::stallNextEncryption(uint32_t ms,bool restart,int slot,unsigned rounds){
+  stallTargeted=slot>=0&&slot<3;
+  if(stallTargeted)memcpy(stallTarget,_config.slots[slot].address,6);
+  restartAfterStall=restart;stallNextEncryptionMs=ms;
+  // rounds>0: keep killing this computer's encryption across restarts.
+  testRounds.magic=rounds&&restart&&stallTargeted?testRoundsMagic:0;testRounds.remaining=rounds;testRounds.ms=ms;memcpy(testRounds.target,stallTarget,6);
+}
+bool BleHid::dropSlot(unsigned slot){
+  bool dropped=false;
+  for(const auto &p:_peers)if(p.slot==int(slot)&&p.handle!=MultiHostRouter::NONE){drop(p.handle,ConnectionLog::TestDrop);dropped=true;}
+  return dropped;
 }
 void BleHid::drop(uint16_t handle,uint8_t cause){
   ble_gap_conn_desc live;const bool found=ble_gap_conn_find(handle,&live)==0;
   const auto p=peer(handle);
   Serial.printf("[BLE] Dropping handle %u: %s\n",handle,connectionCauseName(cause));
-  recordConnection(ConnectionLog::Dropped,p&&p->slot>=0?uint8_t(p->slot):0xff,cause,found?&live.peer_id_addr:nullptr,true);
+  recordConnection(ConnectionLog::Dropped,p&&p->slot>=0?uint8_t(p->slot):0xff,cause,found?&live.peer_id_addr:nullptr,true,p?p->rssi:0);
   if(_server)_server->disconnect(handle);
 }
 
@@ -246,7 +295,7 @@ void BleHid::handle(const Event &e) {
     auto p = peer(e.handle);
     if(p && p->slot==int(selected())){++_connectionRevision;_calibrationPending.clear();_pendingMouse.clear();_pendingKeyboard.clear();}
     const uint8_t hciReason=e.reason>=0x200&&e.reason<0x300?uint8_t(e.reason-0x200):0xff;
-    recordConnection(ConnectionLog::Disconnected,p&&p->slot>=0?uint8_t(p->slot):0xff,hciReason,p?&p->identity:&e.identity,true);
+    recordConnection(ConnectionLog::Disconnected,p&&p->slot>=0?uint8_t(p->slot):0xff,hciReason,p?&p->identity:&e.identity,true,p?p->rssi:0);
     if (p) { Serial.printf("[BLE] Disconnected slot %d (reason 0x%02x)\n", p->slot + 1, hciReason); *p = {}; }
     return;
   }
@@ -307,7 +356,8 @@ void BleHid::handle(const Event &e) {
     p->slot = slot; p->identity = identity; p->encrypted = true;
     _router.connect(slot, e.handle);
     Serial.printf("[BLE] Authenticated slot %d\n", slot + 1);
-    recordConnection(ConnectionLog::Secured,uint8_t(slot),0,&identity,false);
+    {int8_t rssi=0;if(ble_gap_conn_rssi(e.handle,&rssi)==0)p->rssi=rssi;}
+    recordConnection(ConnectionLog::Secured,uint8_t(slot),0,&identity,false,p->rssi);
   }
   updateReady(*p);
   if(e.kind==EdgeSubscription||e.kind==EdgeSample){
@@ -345,6 +395,7 @@ void BleHid::loop() {
     if(ble_gap_conn_find(p.handle,&live)!=0)continue;
     // Bonded reconnections can restore encryption without the callback sequence
     // used during first pairing. Treat the host stack's live state as authority.
+    if(millis()-p.lastRssiCheck>=1000){p.lastRssiCheck=millis();int8_t rssi=0;if(ble_gap_conn_rssi(p.handle,&rssi)==0)p.rssi=rssi;}
     if(!p.encrypted&&live.sec_state.encrypted&&live.sec_state.bonded){
       Event restored{Authenticated,p.handle,live.peer_id_addr,true,true,0,1};handle(restored);
     }
@@ -548,8 +599,8 @@ void BleHid::printStatus() {
     Serial.printf(" %u:%s", i + 1, _router.connected(i) ? "ready" : (_assigned[i] ? "offline" : "unpaired"));
   Serial.println();
   for (const auto &p : _peers) if (p.handle != MultiHostRouter::NONE) {
-    Serial.printf("[BLE diagnostic] handle=%u slot=%d encrypted=%u subscriptions=%u\n",
-                  p.handle,p.slot+1,p.encrypted,p.subscribed);
+    Serial.printf("[BLE diagnostic] handle=%u slot=%d encrypted=%u subscriptions=%u rssi=%d\n",
+                  p.handle,p.slot+1,p.encrypted,p.subscribed,p.rssi);
     ble_gap_conn_desc live;
     if(ble_gap_conn_find(p.handle,&live)==0){
       Serial.printf("[BLE diagnostic] interval=%.2fms latency=%u liveEncrypted=%u liveBonded=%u knownSlot=%d\n",live.conn_itvl*1.25,live.conn_latency,live.sec_state.encrypted,live.sec_state.bonded,knownSlot(live.peer_id_addr)+1);

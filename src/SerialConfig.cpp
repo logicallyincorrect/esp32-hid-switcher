@@ -53,6 +53,11 @@ void Application::serialRequest(const char *line){
         if(op=="select"){_input.barrier();select(slot);ok=_ble.selected()==slot;}
         else if(request["confirm"].is<bool>()&&request["confirm"].as<bool>()){error=_ble.forgetComputer(slot);ok=error.isEmpty();}
       }
+    }else if(op=="test-stall-encryption"){
+      if(request["ms"].is<unsigned>()&&request["ms"].as<unsigned>()<=10000){_ble.stallNextEncryption(request["ms"],request["restart"]|false,request["slot"]|-1,request["rounds"]|0u);ok=true;}
+    }else if(op=="test-drop"){
+      if(request["slot"].is<unsigned>()&&request["slot"].as<unsigned>()<3)ok=_ble.dropSlot(request["slot"]);
+      if(!ok)error="No connected computer in that slot";
     }else if(op=="edge"){
       if(request["value"].is<unsigned>())ok=_ble.setEdgeThreshold(request["value"]);
     }else if(op=="monitor-layout"){
