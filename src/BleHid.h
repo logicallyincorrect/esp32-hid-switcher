@@ -85,6 +85,9 @@ public:
   int presetShortcutAction(const uint8_t *keys,uint8_t modifiers,uint8_t buttons,uint8_t kind=0)const;
   void selectSlot(uint8_t slot);
   String forgetComputer(unsigned slot);
+  // Test hooks for reproducing reconnection failures.
+  void stallNextEncryption(uint32_t ms, bool restart=false, int slot=-1, unsigned rounds=0);
+  bool dropSlot(unsigned slot);
   uint32_t menuSession()const{return _connectionRevision;}
   uint32_t menuReportSpacing()const{return (mouseIntervalUs()+999)/1000;}
   bool sendMenuReport(const uint8_t *report){return _router.tryKeyboard(report);}
@@ -127,6 +130,7 @@ private:
     ble_addr_t identity = {};
     ReconnectGuard recovery;
     uint32_t lastSubscriptionCheck=0;
+    int8_t rssi=0;uint32_t lastRssiCheck=0; // switcher-side signal of this computer
     bool intervalAttempted=false;
     bool edgeSubscribed=false;
     uint32_t edgeSentEpoch=0,edgeSentAt=0;
@@ -196,7 +200,7 @@ private:
   uint32_t _lastAdvertise = 0;
   void enqueue(Kind kind, const NimBLEConnInfo &info, uint16_t sub = 0, uint8_t reportId=1, uint16_t reason=0);
   void drop(uint16_t handle, uint8_t cause);
-  void recordConnection(uint8_t kind, uint8_t slot, uint8_t code, const ble_addr_t *identity, bool persist);
+  void recordConnection(uint8_t kind, uint8_t slot, uint8_t code, const ble_addr_t *identity, bool persist, int8_t rssi=0);
   void handle(const Event &event);
   Peer *peer(uint16_t handle);
   int knownSlot(const ble_addr_t &identity);
