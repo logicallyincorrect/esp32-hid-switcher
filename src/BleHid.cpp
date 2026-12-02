@@ -139,8 +139,11 @@ void BleHid::begin(uint8_t slot) {
   // then hears advertising and keeps starting connections the switcher cannot
   // hear back; links that die mid-encryption make macOS stop reconnecting.
   // Quiet advertising makes computers start connecting only where the switcher
-  // hears them at about -84 dBm or better. Connections keep the default power.
-  constexpr int8_t advertisingDbm=-12;
+  // can hold the link. Measured: links die below about -80 dBm at the switcher,
+  // and at -12 dBm advertising a Mac still connected at -85..-90 dBm. Use the
+  // chip minimum; at the desk computers still hear it at about -73..-78 dBm.
+  // Connections keep the default power.
+  constexpr int8_t advertisingDbm=-24;
   if(!NimBLEDevice::setPower(advertisingDbm,NimBLETxPowerType::Advertise))Serial.println("[BLE] Could not set advertising power");
   if(testRounds.magic==testRoundsMagic&&testRounds.remaining&&testRounds.remaining<=1000){
     memcpy(stallTarget,testRounds.target,6);stallTargeted=true;restartAfterStall=true;stallNextEncryptionMs=testRounds.ms;
